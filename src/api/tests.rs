@@ -24,14 +24,19 @@ use tower::ServiceExt;
 /// What differs between the two kinds as seen from outside the API.
 #[derive(Clone, Copy)]
 struct Spec {
+    /// URL of this kind's endpoint.
     path: &'static str,
+    /// URL of the other kind. Used to check that the two kinds never mix.
     other_path: &'static str,
+    /// A category that is valid for this kind.
     category: &'static str,
+    /// A second valid category. Used for updates, filters and the seed data.
     other_category: &'static str,
     /// A category that is valid for the *other* kind only.
     foreign_category: &'static str,
 }
 
+/// Income: its endpoint and categories.
 const INCOME: Spec = Spec {
     path: "/api/incomes",
     other_path: "/api/expenses",
@@ -40,6 +45,7 @@ const INCOME: Spec = Spec {
     foreign_category: "Rent",
 };
 
+/// Expense: its endpoint and categories.
 const EXPENSE: Spec = Spec {
     path: "/api/expenses",
     other_path: "/api/incomes",
@@ -48,11 +54,14 @@ const EXPENSE: Spec = Spec {
     foreign_category: "Salary",
 };
 
+/// Builds the real router on this test's fresh database, after running the migrations.
 async fn app(pool: PgPool) -> Router {
     crate::db::migrate(&pool).await.unwrap();
     crate::api::app(pool)
 }
 
+/// Sends one HTTP request straight into the router (no network involved).
+/// Returns the status and the JSON body (`null` when the body is empty).
 async fn call(app: &Router, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
     let request = Request::builder()
         .method(method)
@@ -73,10 +82,12 @@ async fn call(app: &Router, method: Method, uri: &str, body: Option<Value>) -> (
     (status, value)
 }
 
+/// Shortcut for a GET request.
 async fn get(app: &Router, uri: &str) -> (StatusCode, Value) {
     call(app, Method::GET, uri, None).await
 }
 
+/// A valid payload for create and update. Tests copy it and break one field at a time.
 fn body(spec: Spec) -> Value {
     json!({
         "amount_cents": 12_50,
@@ -87,12 +98,14 @@ fn body(spec: Spec) -> Value {
     })
 }
 
+/// POSTs a record, asserts the answer is 201 Created, and returns the created record.
 async fn create(app: &Router, spec: Spec, payload: Value) -> Value {
     let (status, value) = call(app, Method::POST, spec.path, Some(payload)).await;
     assert_eq!(status, StatusCode::CREATED, "{value}");
     value
 }
 
+/// How many records the list endpoint reports for `path`, ignoring paging.
 async fn total_items(app: &Router, path: &str) -> i64 {
     get(app, path).await.1["pagination"]["total_items"]
         .as_i64()
@@ -124,6 +137,7 @@ async fn seed(app: &Router, spec: Spec) {
     }
 }
 
+/// The record ids on one page of a list response, in the order returned.
 fn ids(list: &Value) -> Vec<String> {
     list["data"]
         .as_array()
@@ -133,6 +147,8 @@ fn ids(list: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The amounts on one page of a list response, in the order returned.
+/// Seeded amounts rise with date and source, so this is how tests check sort order.
 fn amounts(list: &Value) -> Vec<i64> {
     list["data"]
         .as_array()
@@ -143,6 +159,10 @@ fn amounts(list: &Value) -> Vec<i64> {
 }
 
 /// Defines `<name>::{incomes, expenses}` tests that run the same body for each kind.
+///
+/// Every scenario below is a plain async function taking the router and a `Spec`.
+/// `api_test!(that_function)` turns it into two real tests, one per kind. Each one
+/// gets its own empty database from `#[sqlx::test]`, with the migrations applied.
 macro_rules! api_test {
     ($name:ident) => {
         mod $name {
@@ -163,8 +183,9 @@ macro_rules! api_test {
     };
 }
 
-// ---------- create / read ----------
+// ---------- create / read: POST and GET one record ----------
 
+/// Creating a record answers 201 with every field filled in, and reading it back gives the same record.
 async fn create_returns_201_and_can_be_read_back(app: Router, spec: Spec) {
     let created = create(&app, spec, body(spec)).await;
     assert_eq!(created["amount_cents"], 1250);
@@ -181,6 +202,7 @@ async fn create_returns_201_and_can_be_read_back(app: Router, spec: Spec) {
 }
 api_test!(create_returns_201_and_can_be_read_back);
 
+/// Surrounding spaces are trimmed, and a blank description is stored as null.
 async fn create_normalizes_input(app: Router, spec: Spec) {
     let created = create(
         &app,
@@ -200,6 +222,7 @@ async fn create_normalizes_input(app: Router, spec: Spec) {
 }
 api_test!(create_normalizes_input);
 
+/// Each bad payload (amount, source, category, description) is refused with 422, and nothing reaches the database.
 async fn create_rejects_invalid_input_and_stores_nothing(app: Router, spec: Spec) {
     let with = |field: &str, value: Value| {
         let mut payload = body(spec);
@@ -224,6 +247,7 @@ async fn create_rejects_invalid_input_and_stores_nothing(app: Router, spec: Spec
 }
 api_test!(create_rejects_invalid_input_and_stores_nothing);
 
+/// A missing or fractional amount (12.5) is refused. Amounts are whole cents.
 async fn create_requires_an_integer_amount(app: Router, spec: Spec) {
     // Amounts are integer cents; a missing or fractional amount must never be guessed at.
     let mut missing_amount = body(spec);
@@ -255,6 +279,7 @@ async fn create_accepts_multibyte_text_at_the_character_limit(app: Router, spec:
 }
 api_test!(create_accepts_multibyte_text_at_the_character_limit);
 
+/// Asking for an id that does not exist gives 404 with an error message.
 async fn get_unknown_id_returns_404(app: Router, spec: Spec) {
     let unknown = uuid::Uuid::new_v4();
     let (status, error) = get(&app, &format!("{}/{unknown}", spec.path)).await;
@@ -263,8 +288,9 @@ async fn get_unknown_id_returns_404(app: Router, spec: Spec) {
 }
 api_test!(get_unknown_id_returns_404);
 
-// ---------- update ----------
+// ---------- update: PUT ----------
 
+/// A valid update changes the fields and `updated_at` but keeps `id` and `created_at`. An invalid update is refused and changes nothing.
 async fn update_changes_fields_and_bumps_updated_at(app: Router, spec: Spec) {
     let created = create(&app, spec, body(spec)).await;
     let id = created["id"].as_str().unwrap();
@@ -306,6 +332,7 @@ async fn update_changes_fields_and_bumps_updated_at(app: Router, spec: Spec) {
 }
 api_test!(update_changes_fields_and_bumps_updated_at);
 
+/// Updating an id that does not exist gives 404.
 async fn update_unknown_id_returns_404(app: Router, spec: Spec) {
     let unknown = uuid::Uuid::new_v4();
     let (status, _) = call(
@@ -319,8 +346,9 @@ async fn update_unknown_id_returns_404(app: Router, spec: Spec) {
 }
 api_test!(update_unknown_id_returns_404);
 
-// ---------- delete ----------
+// ---------- delete: DELETE ----------
 
+/// Delete answers 204 and the record is gone. Deleting it again gives 404, and other records are untouched.
 async fn delete_removes_the_record(app: Router, spec: Spec) {
     let created = create(&app, spec, body(spec)).await;
     let keep = create(&app, spec, body(spec)).await;
@@ -343,8 +371,9 @@ async fn delete_removes_the_record(app: Router, spec: Spec) {
 }
 api_test!(delete_removes_the_record);
 
-// ---------- list ----------
+// ---------- list: GET the collection (paging, sorting, filters) ----------
 
+/// With no records, the list is empty and every total is zero (page 1, 10 per page by default).
 async fn empty_list_has_zero_totals(app: Router, spec: Spec) {
     let (status, list) = get(&app, spec.path).await;
     assert_eq!(status, StatusCode::OK);
@@ -357,6 +386,7 @@ async fn empty_list_has_zero_totals(app: Router, spec: Spec) {
 }
 api_test!(empty_list_has_zero_totals);
 
+/// 12 records over pages of 5 give 5, 5 and 2 rows. The total amount covers all pages, a page past the end is empty, and no row repeats or goes missing.
 async fn list_paginates_and_totals_cover_all_pages(app: Router, spec: Spec) {
     seed(&app, spec).await;
     let total: i64 = (1..=12).map(|n| n * 100).sum();
@@ -450,6 +480,7 @@ async fn list_sorts_by_each_allowed_field(app: Router, spec: Spec) {
 }
 api_test!(list_sorts_by_each_allowed_field);
 
+/// When rows tie on the sort column, the order falls back to `id`, so paging stays stable.
 async fn sorting_on_ties_falls_back_to_id_order(app: Router, spec: Spec) {
     // 25 identical rows tie on every sort column, so only the `id ASC` tie-break
     // decides the order. It must be deterministic and consistent across pages.
@@ -473,6 +504,7 @@ async fn sorting_on_ties_falls_back_to_id_order(app: Router, spec: Spec) {
 }
 api_test!(sorting_on_ties_falls_back_to_id_order);
 
+/// Search (source and description, ignoring case), category and date range each narrow the list correctly. They combine, and the total follows the filter.
 async fn list_filters_by_search_category_and_dates(app: Router, spec: Spec) {
     seed(&app, spec).await;
 
@@ -527,6 +559,7 @@ async fn list_filters_by_search_category_and_dates(app: Router, spec: Spec) {
 }
 api_test!(list_filters_by_search_category_and_dates);
 
+/// Bad paging, sort or filter values in the URL are refused with 422, including a category that only the other kind accepts.
 async fn list_rejects_invalid_query_parameters(app: Router, spec: Spec) {
     for query in [
         "page=0",
@@ -550,6 +583,7 @@ async fn list_rejects_invalid_query_parameters(app: Router, spec: Spec) {
 }
 api_test!(list_rejects_invalid_query_parameters);
 
+/// SQL injection text in the search or in a field is treated as plain text. The tables survive and the text is stored as typed.
 async fn hostile_input_is_treated_as_data(app: Router, spec: Spec) {
     seed(&app, spec).await;
     let attack = "x'%3B%20DROP%20TABLE%20incomes%3B%20DROP%20TABLE%20expenses%3B--";
@@ -568,8 +602,9 @@ async fn hostile_input_is_treated_as_data(app: Router, spec: Spec) {
 }
 api_test!(hostile_input_is_treated_as_data);
 
-// ---------- kinds stay separate ----------
+// ---------- kinds stay separate: income and expense never mix ----------
 
+/// A record of one kind is invisible to the other kind: not in its list, not fetchable, not deletable.
 async fn kinds_do_not_share_data(app: Router, spec: Spec) {
     let created = create(&app, spec, body(spec)).await;
     let id = created["id"].as_str().unwrap();
@@ -595,8 +630,9 @@ async fn kinds_do_not_share_data(app: Router, spec: Spec) {
 }
 api_test!(kinds_do_not_share_data);
 
-// ---------- app-level ----------
+// ---------- app-level: not specific to one kind ----------
 
+/// `GET /health` answers 200 with `{"status": "ok"}`.
 #[sqlx::test(migrations = false)]
 #[ignore = "needs DATABASE_URL"]
 async fn health_check_reports_ok(pool: PgPool) {
@@ -605,6 +641,7 @@ async fn health_check_reports_ok(pool: PgPool) {
     assert_eq!(value["status"], "ok");
 }
 
+/// Running the migrations again (the app does this on every start) keeps the existing data.
 #[sqlx::test(migrations = false)]
 #[ignore = "needs DATABASE_URL"]
 async fn migrations_are_idempotent_and_keep_data(pool: PgPool) {
