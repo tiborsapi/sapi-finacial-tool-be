@@ -17,6 +17,7 @@ const MAX_PAGE_SIZE: u32 = 100;
 pub fn router() -> Router<PgPool> {
     Router::new()
         .route("/api/incomes", get(list_incomes).post(create_income))
+        .route("/api/incomes/summary", get(income_summary))
         .route(
             "/api/incomes/:id",
             get(get_income).put(update_income).delete(delete_income),
@@ -85,6 +86,40 @@ struct Pagination {
     per_page: u32,
     total_items: i64,
     total_pages: i64,
+}
+
+/// Query parameters of `GET /api/incomes/summary`.
+///
+/// The dates are kept as raw strings so that a malformed value is reported
+/// with the same `422` error body as every other validation failure. Any other
+/// parameter (`category`, `q`, `page`, ...) is deliberately ignored: the chart
+/// always shows the category distribution of the whole period.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SummaryQuery {
+    from: Option<String>,
+    to: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SummaryRange {
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, FromRow)]
+pub struct CategoryTotal {
+    category: String,
+    total_cents: i64,
+    count: i64,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct IncomeSummary {
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    total_cents: i64,
+    by_category: Vec<CategoryTotal>,
 }
 
 #[derive(Serialize)]
@@ -201,6 +236,44 @@ fn validate_filters(filters: &IncomeFilters) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn parse_summary_date(value: Option<&str>, field: &str) -> Result<Option<NaiveDate>, ApiError> {
+    match value.map(str::trim).filter(|value| !value.is_empty()) {
+        None => Ok(None),
+        Some(value) => NaiveDate::parse_from_str(value, "%Y-%m-%d")
+            .map(Some)
+            .map_err(|_| ApiError::bad_request(format!("The {field} date must use YYYY-MM-DD"))),
+    }
+}
+
+fn validate_summary_query(query: &SummaryQuery) -> Result<SummaryRange, ApiError> {
+    let from = parse_summary_date(query.from.as_deref(), "start")?;
+    let to = parse_summary_date(query.to.as_deref(), "end")?;
+    if from.zip(to).is_some_and(|(from, to)| from > to) {
+        return Err(ApiError::bad_request(
+            "The start date must be on or before the end date",
+        ));
+    }
+    Ok(SummaryRange { from, to })
+}
+
+/// Orders categories by total (descending) and then by name (ascending) and
+/// derives the overall total from the aggregated categories.
+fn build_summary(range: SummaryRange, mut by_category: Vec<CategoryTotal>) -> IncomeSummary {
+    by_category.sort_by(|left, right| {
+        right
+            .total_cents
+            .cmp(&left.total_cents)
+            .then_with(|| left.category.cmp(&right.category))
+    });
+    let total_cents = by_category.iter().map(|item| item.total_cents).sum();
+    IncomeSummary {
+        from: range.from,
+        to: range.to,
+        total_cents,
+        by_category,
+    }
+}
+
 fn sort_column(sort_by: &str) -> Result<&'static str, ApiError> {
     match sort_by {
         "received_on" => Ok("received_on"),
@@ -284,6 +357,37 @@ async fn list_incomes(
         },
         total_amount_cents,
     }))
+}
+
+async fn income_summary(
+    State(pool): State<PgPool>,
+    Query(query): Query<SummaryQuery>,
+) -> Result<Json<IncomeSummary>, ApiError> {
+    let range = validate_summary_query(&query)?;
+
+    let rows = sqlx::query_as::<_, CategoryTotal>(
+        "SELECT category,
+                COALESCE(SUM(amount_cents), 0)::BIGINT AS total_cents,
+                COUNT(*)::BIGINT AS count
+         FROM incomes
+         WHERE ($1::date IS NULL OR received_on >= $1)
+           AND ($2::date IS NULL OR received_on <= $2)
+         GROUP BY category
+         ORDER BY total_cents DESC, category ASC",
+    )
+    .bind(range.from)
+    .bind(range.to)
+    .fetch_all(&pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let summary = build_summary(range, rows);
+    tracing::info!(
+        total_cents = summary.total_cents,
+        categories = summary.by_category.len(),
+        "income_summary_requested"
+    );
+    Ok(Json(summary))
 }
 
 async fn get_income(
@@ -527,6 +631,136 @@ mod tests {
 
         for filters in invalid_filters {
             let error = validate_filters(&filters).unwrap_err();
+            assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+    }
+
+    fn category_total(category: &str, total_cents: i64, count: i64) -> CategoryTotal {
+        CategoryTotal {
+            category: category.to_owned(),
+            total_cents,
+            count,
+        }
+    }
+
+    fn open_range() -> SummaryRange {
+        SummaryRange {
+            from: None,
+            to: None,
+        }
+    }
+
+    #[test]
+    fn summary_total_is_the_sum_of_the_category_totals() {
+        let summary = build_summary(
+            open_range(),
+            vec![
+                category_total("Freelance", 90_025, 2),
+                category_total("Salary", 420_050, 1),
+                category_total("Other", 2_000, 1),
+            ],
+        );
+
+        assert_eq!(summary.total_cents, 512_075);
+        assert_eq!(
+            summary
+                .by_category
+                .iter()
+                .map(|c| c.total_cents)
+                .sum::<i64>(),
+            summary.total_cents
+        );
+    }
+
+    #[test]
+    fn summary_orders_categories_by_total_desc_then_name_asc() {
+        let summary = build_summary(
+            open_range(),
+            vec![
+                category_total("Other", 500, 1),
+                category_total("Business", 900, 1),
+                category_total("Freelance", 500, 3),
+                category_total("Salary", 100, 1),
+            ],
+        );
+
+        let order: Vec<&str> = summary
+            .by_category
+            .iter()
+            .map(|item| item.category.as_str())
+            .collect();
+        assert_eq!(order, ["Business", "Freelance", "Other", "Salary"]);
+    }
+
+    #[test]
+    fn empty_summary_has_zero_total_and_no_categories() {
+        let summary = build_summary(open_range(), Vec::new());
+        assert_eq!(summary.total_cents, 0);
+        assert!(summary.by_category.is_empty());
+    }
+
+    #[test]
+    fn summary_serializes_to_the_documented_json_shape() {
+        let range = SummaryRange {
+            from: NaiveDate::from_ymd_opt(2026, 1, 1),
+            to: NaiveDate::from_ymd_opt(2026, 1, 31),
+        };
+        let summary = build_summary(range, vec![category_total("Salary", 420_050, 1)]);
+
+        assert_eq!(
+            serde_json::to_value(&summary).unwrap(),
+            serde_json::json!({
+                "from": "2026-01-01",
+                "to": "2026-01-31",
+                "total_cents": 420_050,
+                "by_category": [
+                    { "category": "Salary", "total_cents": 420_050, "count": 1 }
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn summary_without_dates_serializes_null_bounds() {
+        let value = serde_json::to_value(build_summary(open_range(), Vec::new())).unwrap();
+        assert!(value["from"].is_null());
+        assert!(value["to"].is_null());
+    }
+
+    #[test]
+    fn accepts_missing_blank_and_valid_summary_dates() {
+        let open = validate_summary_query(&SummaryQuery::default()).unwrap();
+        assert_eq!(open, open_range());
+
+        let blank = validate_summary_query(&SummaryQuery {
+            from: Some("  ".to_owned()),
+            to: Some(String::new()),
+        })
+        .unwrap();
+        assert_eq!(blank, open_range());
+
+        let same_day = validate_summary_query(&SummaryQuery {
+            from: Some("2026-01-31".to_owned()),
+            to: Some("2026-01-31".to_owned()),
+        })
+        .unwrap();
+        assert_eq!(same_day.from, same_day.to);
+        assert!(same_day.from.is_some());
+    }
+
+    #[test]
+    fn rejects_invalid_summary_dates_and_reversed_ranges() {
+        for (from, to) in [
+            (Some("2026-02-01"), Some("2026-01-01")),
+            (Some("01/02/2026"), None),
+            (None, Some("2026-13-40")),
+            (Some("not-a-date"), Some("2026-01-01")),
+        ] {
+            let query = SummaryQuery {
+                from: from.map(str::to_owned),
+                to: to.map(str::to_owned),
+            };
+            let error = validate_summary_query(&query).unwrap_err();
             assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
         }
     }
