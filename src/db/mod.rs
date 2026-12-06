@@ -10,5 +10,8 @@ pub async fn migrate(pool: &Pool<Postgres>) -> Result<()> {
     sqlx::raw_sql(include_str!("../../migrations/0001_create_incomes.sql"))
         .execute(pool)
         .await?;
+    sqlx::raw_sql(include_str!("../../migrations/0003_create_invoices.sql"))
+        .execute(pool)
+        .await?;
     Ok(())
 }
