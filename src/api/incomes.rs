@@ -487,10 +487,7 @@ mod tests {
         );
         assert_eq!(sort_column("id").unwrap_err().code, "SORT_INVALID");
         assert_eq!(ApiError::not_found().code, "NOT_FOUND");
-        assert_eq!(
-            ApiError::internal(sqlx::Error::PoolClosed).code,
-            "INTERNAL"
-        );
+        assert_eq!(ApiError::internal(sqlx::Error::PoolClosed).code, "INTERNAL");
     }
 
     #[test]
