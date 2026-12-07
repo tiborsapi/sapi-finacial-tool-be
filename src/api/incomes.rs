@@ -90,18 +90,23 @@ struct Pagination {
 #[derive(Serialize)]
 struct ErrorResponse {
     error: String,
+    code: &'static str,
 }
 
+/// `code` is a stable identifier that clients use to translate the error;
+/// `message` is the English description.
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
+    code: &'static str,
     message: String,
 }
 
 impl ApiError {
-    fn bad_request(message: impl Into<String>) -> Self {
+    fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::UNPROCESSABLE_ENTITY,
+            code,
             message: message.into(),
         }
     }
@@ -109,6 +114,7 @@ impl ApiError {
     fn not_found() -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
+            code: "NOT_FOUND",
             message: "Income record not found".to_owned(),
         }
     }
@@ -117,6 +123,7 @@ impl ApiError {
         tracing::error!(%error, "Income request failed");
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "INTERNAL",
             message: "The income request could not be completed".to_owned(),
         }
     }
@@ -128,6 +135,7 @@ impl IntoResponse for ApiError {
             self.status,
             Json(ErrorResponse {
                 error: self.message,
+                code: self.code,
             }),
         )
             .into_response()
@@ -143,15 +151,22 @@ fn validate_input(mut input: IncomeInput) -> Result<IncomeInput, ApiError> {
         .filter(|description| !description.is_empty());
 
     if input.amount_cents <= 0 {
-        return Err(ApiError::bad_request("Amount must be greater than zero"));
+        return Err(ApiError::bad_request(
+            "AMOUNT_NOT_POSITIVE",
+            "Amount must be greater than zero",
+        ));
     }
     if input.source.is_empty() || input.source.len() > 120 {
         return Err(ApiError::bad_request(
+            "SOURCE_LENGTH",
             "Source must contain between 1 and 120 characters",
         ));
     }
     if !CATEGORIES.contains(&input.category.as_str()) {
-        return Err(ApiError::bad_request("Choose a valid income category"));
+        return Err(ApiError::bad_request(
+            "CATEGORY_INVALID",
+            "Choose a valid income category",
+        ));
     }
     if input
         .description
@@ -159,6 +174,7 @@ fn validate_input(mut input: IncomeInput) -> Result<IncomeInput, ApiError> {
         .is_some_and(|description| description.len() > 500)
     {
         return Err(ApiError::bad_request(
+            "DESCRIPTION_TOO_LONG",
             "Description must be at most 500 characters",
         ));
     }
@@ -168,17 +184,26 @@ fn validate_input(mut input: IncomeInput) -> Result<IncomeInput, ApiError> {
 
 fn validate_filters(filters: &IncomeFilters) -> Result<(), ApiError> {
     if filters.page == 0 {
-        return Err(ApiError::bad_request("Page must be at least 1"));
+        return Err(ApiError::bad_request(
+            "PAGE_INVALID",
+            "Page must be at least 1",
+        ));
     }
     if filters.per_page == 0 || filters.per_page > MAX_PAGE_SIZE {
-        return Err(ApiError::bad_request("Page size must be between 1 and 100"));
+        return Err(ApiError::bad_request(
+            "PAGE_SIZE_INVALID",
+            "Page size must be between 1 and 100",
+        ));
     }
     if filters
         .category
         .as_ref()
         .is_some_and(|category| !CATEGORIES.contains(&category.as_str()))
     {
-        return Err(ApiError::bad_request("Choose a valid income category"));
+        return Err(ApiError::bad_request(
+            "CATEGORY_INVALID",
+            "Choose a valid income category",
+        ));
     }
     if filters
         .q
@@ -186,6 +211,7 @@ fn validate_filters(filters: &IncomeFilters) -> Result<(), ApiError> {
         .is_some_and(|search| search.chars().count() > 120)
     {
         return Err(ApiError::bad_request(
+            "SEARCH_TOO_LONG",
             "Search must be at most 120 characters",
         ));
     }
@@ -195,6 +221,7 @@ fn validate_filters(filters: &IncomeFilters) -> Result<(), ApiError> {
         .is_some_and(|(from, to)| from > to)
     {
         return Err(ApiError::bad_request(
+            "DATE_RANGE_INVALID",
             "The start date must be on or before the end date",
         ));
     }
@@ -209,6 +236,7 @@ fn sort_column(sort_by: &str) -> Result<&'static str, ApiError> {
         "category" => Ok("category"),
         "created_at" => Ok("created_at"),
         _ => Err(ApiError::bad_request(
+            "SORT_INVALID",
             "Sort by received_on, amount, source, category, or created_at",
         )),
     }
@@ -218,7 +246,10 @@ fn sort_direction(sort_order: &str) -> Result<&'static str, ApiError> {
     match sort_order {
         "asc" => Ok("ASC"),
         "desc" => Ok("DESC"),
-        _ => Err(ApiError::bad_request("Sort order must be asc or desc")),
+        _ => Err(ApiError::bad_request(
+            "SORT_INVALID",
+            "Sort order must be asc or desc",
+        )),
     }
 }
 
@@ -444,6 +475,22 @@ mod tests {
             let error = validate_input(invalid).unwrap_err();
             assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
         }
+    }
+
+    #[test]
+    fn reports_stable_error_codes() {
+        let mut zero_amount = valid_input();
+        zero_amount.amount_cents = 0;
+        assert_eq!(
+            validate_input(zero_amount).unwrap_err().code,
+            "AMOUNT_NOT_POSITIVE"
+        );
+        assert_eq!(sort_column("id").unwrap_err().code, "SORT_INVALID");
+        assert_eq!(ApiError::not_found().code, "NOT_FOUND");
+        assert_eq!(
+            ApiError::internal(sqlx::Error::PoolClosed).code,
+            "INTERNAL"
+        );
     }
 
     #[test]
