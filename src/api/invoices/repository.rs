@@ -1,6 +1,9 @@
 //! PostgreSQL access for invoices. Every query is parameterized; the only
 //! interpolated SQL fragments are compile-time constants and allowlisted
 //! sort columns from [`ListQuery`].
+//!
+//! Each SQL statement runs in its own [`statement`] span, so a request's trace
+//! shows how long every query took.
 
 use chrono::NaiveDate;
 use sqlx::{
@@ -8,6 +11,7 @@ use sqlx::{
     query::QueryAs,
     FromRow, PgPool, Postgres,
 };
+use tracing::{Instrument, Span};
 use uuid::Uuid;
 
 use super::{
@@ -37,6 +41,20 @@ pub struct InvoicePage {
 pub struct Updated {
     pub previous_status: InvoiceStatus,
     pub invoice: Invoice,
+}
+
+/// The span of one SQL statement on the invoices table, named like
+/// `SELECT invoices (totals)`. It holds no parameter values: amounts and
+/// partner names stay out of the traces.
+fn statement(name: &'static str, operation: &'static str) -> Span {
+    tracing::info_span!(
+        "db_statement",
+        otel.name = name,
+        otel.kind = "client",
+        db.system.name = "postgresql",
+        db.operation.name = operation,
+        db.collection.name = "invoices",
+    )
 }
 
 /// Binds the filter parameters `$1`..`$7` shared by the listing queries.
@@ -74,6 +92,7 @@ pub async fn list(
     let (total_items, open_amount_cents, overdue_amount_cents): (i64, i64, i64) =
         with_filters(&totals_sql, query, today)
             .fetch_one(pool)
+            .instrument(statement("SELECT invoices (totals)", "SELECT"))
             .await
             .map_err(ApiError::internal)?;
 
@@ -87,6 +106,7 @@ pub async fn list(
         .bind(query.limit())
         .bind(query.offset())
         .fetch_all(pool)
+        .instrument(statement("SELECT invoices (page)", "SELECT"))
         .await
         .map_err(ApiError::internal)?;
 
@@ -107,6 +127,7 @@ pub async fn find(pool: &PgPool, id: Uuid, today: NaiveDate) -> Result<Invoice, 
     ))
     .bind(id)
     .fetch_optional(pool)
+    .instrument(statement("SELECT invoices (by id)", "SELECT"))
     .await
     .map_err(ApiError::internal)?
     .map(|invoice| invoice.with_overdue_flag(today))
@@ -136,6 +157,7 @@ pub async fn insert(
     .bind(draft.description)
     .bind(draft.income_id)
     .fetch_one(pool)
+    .instrument(statement("INSERT invoices", "INSERT"))
     .await
     .map_err(ApiError::from_write)?;
     Ok(invoice.with_overdue_flag(today))
@@ -149,12 +171,17 @@ pub async fn update(
     draft: InvoiceDraft,
     today: NaiveDate,
 ) -> Result<Updated, ApiError> {
-    let mut tx = pool.begin().await.map_err(ApiError::internal)?;
+    let mut tx = pool
+        .begin()
+        .instrument(statement("BEGIN", "BEGIN"))
+        .await
+        .map_err(ApiError::internal)?;
 
     let (previous,): (String,) =
         sqlx::query_as("SELECT status FROM invoices WHERE id = $1 FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
+            .instrument(statement("SELECT invoices (for update)", "SELECT"))
             .await
             .map_err(ApiError::internal)?
             .ok_or_else(ApiError::not_found)?;
@@ -189,10 +216,14 @@ pub async fn update(
     .bind(draft.description)
     .bind(draft.income_id)
     .fetch_one(&mut *tx)
+    .instrument(statement("UPDATE invoices", "UPDATE"))
     .await
     .map_err(ApiError::from_write)?;
 
-    tx.commit().await.map_err(ApiError::internal)?;
+    tx.commit()
+        .instrument(statement("COMMIT", "COMMIT"))
+        .await
+        .map_err(ApiError::internal)?;
     Ok(Updated {
         previous_status,
         invoice: invoice.with_overdue_flag(today),
@@ -203,6 +234,7 @@ pub async fn delete(pool: &PgPool, id: Uuid) -> Result<(), ApiError> {
     let result = sqlx::query("DELETE FROM invoices WHERE id = $1")
         .bind(id)
         .execute(pool)
+        .instrument(statement("DELETE invoices", "DELETE"))
         .await
         .map_err(ApiError::internal)?;
     if result.rows_affected() == 0 {

@@ -3,8 +3,9 @@
 pub mod api;
 pub mod config;
 pub mod db;
+pub mod telemetry;
 
-use axum::{routing::get, Router};
+use axum::{middleware, routing::get, Router};
 use sqlx::PgPool;
 use tower_http::trace::TraceLayer;
 
@@ -14,6 +15,11 @@ pub fn app(pool: PgPool) -> Router {
         .merge(api::incomes::router())
         .merge(api::invoices::router())
         .route("/health", get(api::health::health_check))
-        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(telemetry::expose_trace_id))
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(telemetry::request_span)
+                .on_response(telemetry::record_response),
+        )
         .with_state(pool)
 }

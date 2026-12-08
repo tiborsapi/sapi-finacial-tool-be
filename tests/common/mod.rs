@@ -6,7 +6,7 @@
 
 use axum::{
     body::{to_bytes, Body},
-    http::{Method, Request, StatusCode},
+    http::{Method, Request, Response, StatusCode},
     Router,
 };
 use chrono::{Days, NaiveDate, Utc};
@@ -25,6 +25,11 @@ impl Api {
         }
     }
 
+    /// Sends a request as it is and returns the whole response.
+    pub async fn request(&self, request: Request<Body>) -> Response<Body> {
+        self.app.clone().oneshot(request).await.unwrap()
+    }
+
     pub async fn send(
         &self,
         method: Method,
@@ -40,7 +45,7 @@ impl Api {
         }
         .unwrap();
 
-        let response = self.app.clone().oneshot(request).await.unwrap();
+        let response = self.request(request).await;
         let status = response.status();
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let json = if bytes.is_empty() {

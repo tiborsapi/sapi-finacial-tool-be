@@ -3,6 +3,10 @@
 //! Layers: [`validation`] turns request data into typed values, [`repository`]
 //! talks to PostgreSQL, and the handlers below only connect the two and log
 //! the audit events.
+//!
+//! Tracing: each handler runs in an `invoices.*` span inside the request span
+//! (see [`crate::telemetry`]), with child spans for validation and for every
+//! SQL statement.
 
 mod error;
 mod model;
@@ -58,6 +62,7 @@ struct Pagination {
     total_pages: i64,
 }
 
+#[tracing::instrument(name = "invoices.list", skip_all)]
 async fn list_invoices(
     State(pool): State<PgPool>,
     Query(filters): Query<InvoiceFilters>,
@@ -79,6 +84,7 @@ async fn list_invoices(
     }))
 }
 
+#[tracing::instrument(name = "invoices.get", skip_all, fields(invoice.id = %id))]
 async fn get_invoice(
     State(pool): State<PgPool>,
     Path(id): Path<Uuid>,
@@ -86,6 +92,7 @@ async fn get_invoice(
     repository::find(&pool, id, today()).await.map(Json)
 }
 
+#[tracing::instrument(name = "invoices.create", skip_all)]
 async fn create_invoice(
     State(pool): State<PgPool>,
     Json(input): Json<InvoiceInput>,
@@ -102,6 +109,7 @@ async fn create_invoice(
     Ok((StatusCode::CREATED, Json(invoice)))
 }
 
+#[tracing::instrument(name = "invoices.update", skip_all, fields(invoice.id = %id))]
 async fn update_invoice(
     State(pool): State<PgPool>,
     Path(id): Path<Uuid>,
@@ -130,6 +138,7 @@ async fn update_invoice(
     Ok(Json(invoice))
 }
 
+#[tracing::instrument(name = "invoices.delete", skip_all, fields(invoice.id = %id))]
 async fn delete_invoice(
     State(pool): State<PgPool>,
     Path(id): Path<Uuid>,

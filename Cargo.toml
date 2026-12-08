@@ -15,6 +15,10 @@ tower = "0.5"
 tower-http = { version = "0.5", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
 dotenvy = "0.15"
 thiserror = "1"
 anyhow = "1"
@@ -22,3 +26,4 @@ anyhow = "1"
 [dev-dependencies]
 sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "migrate"], default-features = false }
 tower = { version = "0.5", features = ["util"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "testing"] }

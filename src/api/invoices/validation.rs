@@ -144,6 +144,7 @@ fn settlement(
     }
 }
 
+#[tracing::instrument(name = "invoices.validate_input", skip_all)]
 pub fn validate_input(input: InvoiceInput) -> Result<InvoiceDraft, ApiError> {
     let invoice_number = required_text(
         &input.invoice_number,
@@ -212,6 +213,7 @@ fn sort_order(sort_order: &str) -> Result<&'static str, ApiError> {
     }
 }
 
+#[tracing::instrument(name = "invoices.validate_filters", skip_all)]
 pub fn validate_filters(filters: InvoiceFilters) -> Result<ListQuery, ApiError> {
     if filters.page == 0 {
         return Err(ApiError::unprocessable("Page must be at least 1"));
