@@ -2,4 +2,6 @@ target/
 .env
 .env.local
 **/*.rs.bk
-Cargo.lock
+
+# Bank statements are private: never commit one.
+*.pdf
