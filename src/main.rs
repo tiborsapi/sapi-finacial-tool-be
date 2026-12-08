@@ -25,6 +25,7 @@ async fn main() -> Result<()> {
 
     let app = Router::new()
         .merge(api::incomes::router())
+        .merge(api::invoices::router())
         .route("/health", get(api::health::health_check))
         .layer(TraceLayer::new_for_http())
         .with_state(pool);
