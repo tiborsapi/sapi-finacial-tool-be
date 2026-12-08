@@ -1,7 +1,6 @@
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    response::{IntoResponse, Response},
     routing::get,
     Json, Router,
 };
@@ -10,7 +9,11 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-use super::currencies::{is_supported, DEFAULT_CURRENCY};
+use super::{
+    currencies::{is_supported, DEFAULT_CURRENCY},
+    error::ApiError,
+    exchange_rates::{MAX_RATE_AGE_DAYS, PIVOT_CURRENCY},
+};
 
 const CATEGORIES: &[&str] = &["Salary", "Freelance", "Investments", "Business", "Other"];
 const DEFAULT_PAGE_SIZE: u32 = 10;
@@ -63,6 +66,10 @@ pub struct IncomeFilters {
     category: Option<String>,
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
+    /// Only records stored in this currency.
+    currency: Option<String>,
+    /// Currency of the total and the converted amounts.
+    display_currency: String,
     sort_by: String,
     sort_order: String,
 }
@@ -76,17 +83,33 @@ impl Default for IncomeFilters {
             category: None,
             from: None,
             to: None,
+            currency: None,
+            display_currency: default_currency(),
             sort_by: "received_on".to_owned(),
             sort_order: "desc".to_owned(),
         }
     }
 }
 
+#[derive(Serialize, FromRow)]
+struct ListedIncome {
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    income: Income,
+    /// `null` when there is no usable exchange rate.
+    converted_amount_cents: Option<i64>,
+}
+
 #[derive(Serialize)]
 struct IncomeList {
-    data: Vec<Income>,
+    data: Vec<ListedIncome>,
     pagination: Pagination,
+    display_currency: String,
+    /// Sum of the convertible records, in `display_currency`.
     total_amount_cents: i64,
+    incomplete: bool,
+    unconverted_count: i64,
+    rates_as_of: Option<NaiveDate>,
 }
 
 #[derive(Serialize)]
@@ -97,58 +120,20 @@ struct Pagination {
     total_pages: i64,
 }
 
-#[derive(Serialize)]
-struct ErrorResponse {
-    error: String,
-    code: &'static str,
-}
-
-/// `code` is a stable identifier that clients use to translate the error;
-/// `message` is the English description.
-#[derive(Debug)]
-struct ApiError {
-    status: StatusCode,
-    code: &'static str,
-    message: String,
-}
-
-impl ApiError {
-    fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::UNPROCESSABLE_ENTITY,
-            code,
-            message: message.into(),
-        }
-    }
-
-    fn not_found() -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            code: "NOT_FOUND",
-            message: "Income record not found".to_owned(),
-        }
-    }
-
-    fn internal(error: sqlx::Error) -> Self {
-        tracing::error!(%error, "Income request failed");
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "INTERNAL",
-            message: "The income request could not be completed".to_owned(),
-        }
+fn not_found() -> ApiError {
+    ApiError {
+        status: StatusCode::NOT_FOUND,
+        code: "NOT_FOUND",
+        message: "Income record not found".to_owned(),
     }
 }
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(ErrorResponse {
-                error: self.message,
-                code: self.code,
-            }),
-        )
-            .into_response()
+fn internal(error: sqlx::Error) -> ApiError {
+    tracing::error!(%error, "Income request failed");
+    ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "INTERNAL",
+        message: "The income request could not be completed".to_owned(),
     }
 }
 
@@ -221,6 +206,17 @@ fn validate_filters(filters: &IncomeFilters) -> Result<(), ApiError> {
             "Choose a valid income category",
         ));
     }
+    if !is_supported(&filters.display_currency)
+        || filters
+            .currency
+            .as_deref()
+            .is_some_and(|currency| !is_supported(currency))
+    {
+        return Err(ApiError::bad_request(
+            "CURRENCY_UNSUPPORTED",
+            "Choose a supported currency",
+        ));
+    }
     if filters
         .q
         .as_deref()
@@ -247,7 +243,7 @@ fn validate_filters(filters: &IncomeFilters) -> Result<(), ApiError> {
 fn sort_column(sort_by: &str) -> Result<&'static str, ApiError> {
     match sort_by {
         "received_on" => Ok("received_on"),
-        "amount" => Ok("amount_cents"),
+        "amount" => Ok("converted_amount_cents"),
         "source" => Ok("source"),
         "category" => Ok("category"),
         "created_at" => Ok("created_at"),
@@ -269,6 +265,47 @@ fn sort_direction(sort_order: &str) -> Result<&'static str, ApiError> {
     }
 }
 
+/// Finds the rate of `currency` (an SQL expression) in effect on the record's
+/// date. Future-dated records use the latest rate.
+fn rate_lookup(currency: &str) -> String {
+    format!(
+        "SELECT 1::numeric AS rate, NULL::date AS rate_date WHERE {currency} = '{PIVOT_CURRENCY}'
+         UNION ALL
+         (SELECT rate, rate_date FROM exchange_rates
+          WHERE currency = {currency}
+            AND rate_date <= LEAST(i.received_on, CURRENT_DATE)
+            AND rate_date >= LEAST(i.received_on, CURRENT_DATE) - {MAX_RATE_AGE_DAYS}
+          ORDER BY rate_date DESC LIMIT 1)"
+    )
+}
+
+/// A CTE named `converted`: the filtered incomes with their amount in the
+/// display currency (`$6`). Each record is rounded on its own (half away from
+/// zero), so the total equals the sum of the amounts shown.
+fn converted_incomes() -> String {
+    let source_rate = rate_lookup("i.currency");
+    let target_rate = rate_lookup("$6");
+    format!(
+        "WITH converted AS (
+             SELECT i.*,
+                    CASE WHEN i.currency = $6 THEN i.amount_cents
+                         ELSE ROUND(i.amount_cents * target.rate / source.rate)::BIGINT
+                    END AS converted_amount_cents,
+                    CASE WHEN i.currency <> $6 AND source.rate IS NOT NULL AND target.rate IS NOT NULL
+                         THEN GREATEST(source.rate_date, target.rate_date)
+                    END AS used_rate_date
+             FROM incomes i
+             LEFT JOIN LATERAL ({source_rate}) source ON TRUE
+             LEFT JOIN LATERAL ({target_rate}) target ON TRUE
+             WHERE ($1::text IS NULL OR i.category = $1)
+               AND ($2::date IS NULL OR i.received_on >= $2)
+               AND ($3::date IS NULL OR i.received_on <= $3)
+               AND ($4::text IS NULL OR i.source ILIKE $4 OR COALESCE(i.description, '') ILIKE $4)
+               AND ($5::text IS NULL OR i.currency = $5)
+         )"
+    )
+}
+
 async fn list_incomes(
     State(pool): State<PgPool>,
     Query(filters): Query<IncomeFilters>,
@@ -287,39 +324,52 @@ async fn list_incomes(
         .map(|search| format!("%{search}%"));
     let page_size = i64::from(filters.per_page);
     let offset = i64::from(filters.page - 1) * page_size;
-    let where_clause = "
-        ($1::text IS NULL OR category = $1)
-        AND ($2::date IS NULL OR received_on >= $2)
-        AND ($3::date IS NULL OR received_on <= $3)
-        AND ($4::text IS NULL OR source ILIKE $4 OR COALESCE(description, '') ILIKE $4)
-    ";
+    let currency = filters.currency.as_deref();
+    let display_currency = filters.display_currency.as_str();
+    let converted = converted_incomes();
 
-    let (total_items, total_amount_cents): (i64, i64) = sqlx::query_as(&format!(
-        "SELECT COUNT(*), COALESCE(SUM(amount_cents), 0)::BIGINT FROM incomes WHERE {where_clause}"
+    let (total_items, total_amount_cents, unconverted_count, rates_as_of): (
+        i64,
+        i64,
+        i64,
+        Option<NaiveDate>,
+    ) = sqlx::query_as(&format!(
+        "{converted}
+         SELECT COUNT(*),
+                COALESCE(SUM(converted_amount_cents), 0)::BIGINT,
+                COUNT(*) FILTER (WHERE converted_amount_cents IS NULL),
+                MAX(used_rate_date)
+         FROM converted"
     ))
     .bind(category)
     .bind(from)
     .bind(to)
     .bind(&search)
+    .bind(currency)
+    .bind(display_currency)
     .fetch_one(&pool)
     .await
-    .map_err(ApiError::internal)?;
+    .map_err(internal)?;
 
-    let data = sqlx::query_as::<_, Income>(&format!(
-        "SELECT id, amount_cents, currency, source, category, description, received_on, created_at, updated_at
-         FROM incomes WHERE {where_clause}
-         ORDER BY {sort_column} {sort_direction}, id ASC
-         LIMIT $5 OFFSET $6"
+    let data = sqlx::query_as::<_, ListedIncome>(&format!(
+        "{converted}
+         SELECT id, amount_cents, currency, source, category, description, received_on, created_at, updated_at,
+                converted_amount_cents
+         FROM converted
+         ORDER BY {sort_column} {sort_direction} NULLS LAST, id ASC
+         LIMIT $7 OFFSET $8"
     ))
     .bind(category)
     .bind(from)
     .bind(to)
-    .bind(search)
+    .bind(&search)
+    .bind(currency)
+    .bind(display_currency)
     .bind(page_size)
     .bind(offset)
     .fetch_all(&pool)
     .await
-    .map_err(ApiError::internal)?;
+    .map_err(internal)?;
 
     Ok(Json(IncomeList {
         data,
@@ -329,7 +379,11 @@ async fn list_incomes(
             total_items,
             total_pages: (total_items + page_size - 1) / page_size,
         },
+        display_currency: filters.display_currency,
         total_amount_cents,
+        incomplete: unconverted_count > 0,
+        unconverted_count,
+        rates_as_of,
     }))
 }
 
@@ -344,9 +398,9 @@ async fn get_income(
     .bind(id)
     .fetch_optional(&pool)
     .await
-    .map_err(ApiError::internal)?
+    .map_err(internal)?
     .map(Json)
-    .ok_or_else(ApiError::not_found)
+    .ok_or_else(not_found)
 }
 
 async fn create_income(
@@ -368,7 +422,7 @@ async fn create_income(
     .bind(input.currency)
     .fetch_one(&pool)
     .await
-    .map_err(ApiError::internal)?;
+    .map_err(internal)?;
 
     tracing::info!(
         income_id = %income.id,
@@ -402,8 +456,8 @@ async fn update_income(
     .bind(input.currency)
     .fetch_optional(&pool)
     .await
-    .map_err(ApiError::internal)?
-    .ok_or_else(ApiError::not_found)?;
+    .map_err(internal)?
+    .ok_or_else(not_found)?;
 
     tracing::info!(
         income_id = %income.id,
@@ -423,10 +477,10 @@ async fn delete_income(
         .bind(id)
         .execute(&pool)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(internal)?;
 
     if result.rows_affected() == 0 {
-        return Err(ApiError::not_found());
+        return Err(not_found());
     }
     tracing::info!(income_id = %id, "income_deleted");
     Ok(StatusCode::NO_CONTENT)
@@ -528,15 +582,15 @@ mod tests {
             "AMOUNT_NOT_POSITIVE"
         );
         assert_eq!(sort_column("id").unwrap_err().code, "SORT_INVALID");
-        assert_eq!(ApiError::not_found().code, "NOT_FOUND");
-        assert_eq!(ApiError::internal(sqlx::Error::PoolClosed).code, "INTERNAL");
+        assert_eq!(not_found().code, "NOT_FOUND");
+        assert_eq!(internal(sqlx::Error::PoolClosed).code, "INTERNAL");
     }
 
     #[test]
     fn accepts_supported_sort_fields_and_orders() {
         for (requested, expected) in [
             ("received_on", "received_on"),
-            ("amount", "amount_cents"),
+            ("amount", "converted_amount_cents"),
             ("source", "source"),
             ("category", "category"),
             ("created_at", "created_at"),
@@ -549,7 +603,7 @@ mod tests {
 
     #[test]
     fn rejects_untrusted_sort_fields_and_orders() {
-        assert_eq!(sort_column("amount").unwrap(), "amount_cents");
+        assert_eq!(sort_column("amount").unwrap(), "converted_amount_cents");
         for invalid in ["id", "id; DROP TABLE incomes", "amount_cents"] {
             assert_eq!(
                 sort_column(invalid).unwrap_err().status,
@@ -619,9 +673,9 @@ mod tests {
 
     #[test]
     fn maps_missing_records_and_database_errors_to_expected_statuses() {
-        assert_eq!(ApiError::not_found().status, StatusCode::NOT_FOUND);
+        assert_eq!(not_found().status, StatusCode::NOT_FOUND);
         assert_eq!(
-            ApiError::internal(sqlx::Error::PoolClosed).status,
+            internal(sqlx::Error::PoolClosed).status,
             StatusCode::INTERNAL_SERVER_ERROR
         );
     }
