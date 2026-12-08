@@ -11,6 +11,7 @@ pub async fn migrate(pool: &Pool<Postgres>) -> Result<()> {
     for script in [
         include_str!("../../migrations/0001_create_incomes.sql"),
         include_str!("../../migrations/0002_create_expenses.sql"),
+        include_str!("../../migrations/0003_bank_import.sql"),
     ] {
         sqlx::raw_sql(script).execute(pool).await?;
     }

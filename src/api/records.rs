@@ -52,6 +52,12 @@ pub struct Record {
     received_on: NaiveDate,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    /// "USD" for typed entries, "RON" for rows imported from a bank statement.
+    currency: String,
+    /// "manual" (typed by hand) or "bt" (imported from a Banca Transilvania statement).
+    origin: String,
+    /// The detailed bank category of an imported row (null for typed entries).
+    bank_category: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,7 +101,15 @@ impl Default for Filters {
 struct RecordList {
     data: Vec<Record>,
     pagination: Pagination,
+    /// Sum over all currencies (kept for older clients); see `totals_by_currency`.
     total_amount_cents: i64,
+    totals_by_currency: Vec<CurrencyTotal>,
+}
+
+#[derive(Serialize, FromRow)]
+struct CurrencyTotal {
+    currency: String,
+    total_cents: i64,
 }
 
 #[derive(Serialize)]
@@ -129,6 +143,13 @@ impl ApiError {
         Self {
             status: StatusCode::NOT_FOUND,
             message: format!("{} record not found", K::LABEL),
+        }
+    }
+
+    fn bank_entry(status: StatusCode, message: &str) -> Self {
+        Self {
+            status,
+            message: message.to_owned(),
         }
     }
 
@@ -245,8 +266,20 @@ fn sort_direction(sort_order: &str) -> Result<&'static str, ApiError> {
     }
 }
 
-const COLUMNS: &str =
-    "id, amount_cents, source, category, description, received_on, created_at, updated_at";
+const COLUMNS: &str = "id, amount_cents, source, category, description, received_on, created_at, \
+     updated_at, currency::text AS currency, origin, bank_category";
+
+/// Whether a record exists at all (used to tell 404 from "imported, not editable").
+async fn exists<K: Kind>(pool: &PgPool, id: Uuid) -> Result<bool, ApiError> {
+    let table = K::TABLE;
+    sqlx::query_scalar::<_, bool>(&format!(
+        "SELECT EXISTS (SELECT 1 FROM {table} WHERE id = $1)"
+    ))
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .map_err(ApiError::internal::<K>)
+}
 
 async fn list_records<K: Kind>(
     State(pool): State<PgPool>,
@@ -285,6 +318,18 @@ async fn list_records<K: Kind>(
     .await
     .map_err(ApiError::internal::<K>)?;
 
+    let totals_by_currency = sqlx::query_as::<_, CurrencyTotal>(&format!(
+        "SELECT currency::text AS currency, COALESCE(SUM(amount_cents), 0)::BIGINT AS total_cents
+         FROM {table} WHERE {where_clause} GROUP BY currency ORDER BY currency"
+    ))
+    .bind(category)
+    .bind(from)
+    .bind(to)
+    .bind(&search)
+    .fetch_all(&pool)
+    .await
+    .map_err(ApiError::internal::<K>)?;
+
     let data = sqlx::query_as::<_, Record>(&format!(
         "SELECT {COLUMNS} FROM {table} WHERE {where_clause}
          ORDER BY {sort_column} {sort_direction}, id ASC
@@ -309,6 +354,7 @@ async fn list_records<K: Kind>(
             total_pages: (total_items + page_size - 1) / page_size,
         },
         total_amount_cents,
+        totals_by_currency,
     }))
 }
 
@@ -368,7 +414,7 @@ async fn update_record<K: Kind>(
         "UPDATE {table}
          SET amount_cents = $2, source = $3, category = $4, description = $5,
              received_on = $6, updated_at = NOW()
-         WHERE id = $1
+         WHERE id = $1 AND origin = 'manual'
          RETURNING {COLUMNS}"
     ))
     .bind(id)
@@ -379,8 +425,17 @@ async fn update_record<K: Kind>(
     .bind(input.received_on)
     .fetch_optional(&pool)
     .await
-    .map_err(ApiError::internal::<K>)?
-    .ok_or_else(ApiError::not_found::<K>)?;
+    .map_err(ApiError::internal::<K>)?;
+    let Some(record) = record else {
+        return Err(if exists::<K>(&pool, id).await? {
+            ApiError::bank_entry(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Imported bank entries can only be recategorized",
+            )
+        } else {
+            ApiError::not_found::<K>()
+        });
+    };
 
     tracing::info!(
         record_id = %record.id,
@@ -397,14 +452,23 @@ async fn delete_record<K: Kind>(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     let table = K::TABLE;
-    let result = sqlx::query(&format!("DELETE FROM {table} WHERE id = $1"))
-        .bind(id)
-        .execute(&pool)
-        .await
-        .map_err(ApiError::internal::<K>)?;
+    let result = sqlx::query(&format!(
+        "DELETE FROM {table} WHERE id = $1 AND origin = 'manual'"
+    ))
+    .bind(id)
+    .execute(&pool)
+    .await
+    .map_err(ApiError::internal::<K>)?;
 
     if result.rows_affected() == 0 {
-        return Err(ApiError::not_found::<K>());
+        return Err(if exists::<K>(&pool, id).await? {
+            ApiError::bank_entry(
+                StatusCode::CONFLICT,
+                "Imported bank entries cannot be deleted one by one; revert the import instead",
+            )
+        } else {
+            ApiError::not_found::<K>()
+        });
     }
     tracing::info!(record_id = %id, "{}_deleted", K::NOUN);
     Ok(StatusCode::NO_CONTENT)

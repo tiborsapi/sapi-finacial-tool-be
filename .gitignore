@@ -2,3 +2,6 @@ target/
 .env
 .env.local
 **/*.rs.bk
+
+# Bank statements are private: never commit one.
+*.pdf
