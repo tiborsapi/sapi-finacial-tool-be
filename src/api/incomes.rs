@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
+use super::currencies::{is_supported, DEFAULT_CURRENCY};
+
 const CATEGORIES: &[&str] = &["Salary", "Freelance", "Investments", "Business", "Other"];
 const DEFAULT_PAGE_SIZE: u32 = 10;
 const MAX_PAGE_SIZE: u32 = 100;
@@ -27,6 +29,7 @@ pub fn router() -> Router<PgPool> {
 pub struct Income {
     id: Uuid,
     amount_cents: i64,
+    currency: String,
     source: String,
     category: String,
     description: Option<String>,
@@ -35,9 +38,16 @@ pub struct Income {
     updated_at: DateTime<Utc>,
 }
 
+fn default_currency() -> String {
+    DEFAULT_CURRENCY.to_owned()
+}
+
 #[derive(Debug, Deserialize)]
 pub struct IncomeInput {
     amount_cents: i64,
+    /// ISO 4217 code. Omitted by older clients, which only knew USD.
+    #[serde(default = "default_currency")]
+    currency: String,
     source: String,
     category: String,
     description: Option<String>,
@@ -154,6 +164,12 @@ fn validate_input(mut input: IncomeInput) -> Result<IncomeInput, ApiError> {
         return Err(ApiError::bad_request(
             "AMOUNT_NOT_POSITIVE",
             "Amount must be greater than zero",
+        ));
+    }
+    if !is_supported(&input.currency) {
+        return Err(ApiError::bad_request(
+            "CURRENCY_UNSUPPORTED",
+            "Choose a supported currency",
         ));
     }
     if input.source.is_empty() || input.source.len() > 120 {
@@ -290,7 +306,7 @@ async fn list_incomes(
     .map_err(ApiError::internal)?;
 
     let data = sqlx::query_as::<_, Income>(&format!(
-        "SELECT id, amount_cents, source, category, description, received_on, created_at, updated_at
+        "SELECT id, amount_cents, currency, source, category, description, received_on, created_at, updated_at
          FROM incomes WHERE {where_clause}
          ORDER BY {sort_column} {sort_direction}, id ASC
          LIMIT $5 OFFSET $6"
@@ -322,7 +338,7 @@ async fn get_income(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Income>, ApiError> {
     sqlx::query_as::<_, Income>(
-        "SELECT id, amount_cents, source, category, description, received_on, created_at, updated_at
+        "SELECT id, amount_cents, currency, source, category, description, received_on, created_at, updated_at
          FROM incomes WHERE id = $1",
     )
     .bind(id)
@@ -339,9 +355,9 @@ async fn create_income(
 ) -> Result<(StatusCode, Json<Income>), ApiError> {
     let input = validate_input(input)?;
     let income = sqlx::query_as::<_, Income>(
-        "INSERT INTO incomes (id, amount_cents, source, category, description, received_on)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         RETURNING id, amount_cents, source, category, description, received_on, created_at, updated_at",
+        "INSERT INTO incomes (id, amount_cents, source, category, description, received_on, currency)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING id, amount_cents, currency, source, category, description, received_on, created_at, updated_at",
     )
     .bind(Uuid::new_v4())
     .bind(input.amount_cents)
@@ -349,6 +365,7 @@ async fn create_income(
     .bind(input.category)
     .bind(input.description)
     .bind(input.received_on)
+    .bind(input.currency)
     .fetch_one(&pool)
     .await
     .map_err(ApiError::internal)?;
@@ -357,6 +374,7 @@ async fn create_income(
         income_id = %income.id,
         amount_cents = income.amount_cents,
         category = %income.category,
+        currency = %income.currency,
         "income_created"
     );
     Ok((StatusCode::CREATED, Json(income)))
@@ -371,9 +389,9 @@ async fn update_income(
     let income = sqlx::query_as::<_, Income>(
         "UPDATE incomes
          SET amount_cents = $2, source = $3, category = $4, description = $5,
-             received_on = $6, updated_at = NOW()
+             received_on = $6, currency = $7, updated_at = NOW()
          WHERE id = $1
-         RETURNING id, amount_cents, source, category, description, received_on, created_at, updated_at",
+         RETURNING id, amount_cents, currency, source, category, description, received_on, created_at, updated_at",
     )
     .bind(id)
     .bind(input.amount_cents)
@@ -381,6 +399,7 @@ async fn update_income(
     .bind(input.category)
     .bind(input.description)
     .bind(input.received_on)
+    .bind(input.currency)
     .fetch_optional(&pool)
     .await
     .map_err(ApiError::internal)?
@@ -390,6 +409,7 @@ async fn update_income(
         income_id = %income.id,
         amount_cents = income.amount_cents,
         category = %income.category,
+        currency = %income.currency,
         "income_updated"
     );
     Ok(Json(income))
@@ -419,6 +439,7 @@ mod tests {
     fn valid_input() -> IncomeInput {
         IncomeInput {
             amount_cents: 1250,
+            currency: "USD".to_owned(),
             source: "Consulting".to_owned(),
             category: "Freelance".to_owned(),
             description: Some("Client work".to_owned()),
@@ -475,6 +496,27 @@ mod tests {
             let error = validate_input(invalid).unwrap_err();
             assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
         }
+    }
+
+    #[test]
+    fn rejects_unsupported_currencies() {
+        for invalid in ["JPY", "usd", ""] {
+            let mut input = valid_input();
+            input.currency = invalid.to_owned();
+            assert_eq!(
+                validate_input(input).unwrap_err().code,
+                "CURRENCY_UNSUPPORTED"
+            );
+        }
+    }
+
+    #[test]
+    fn defaults_to_usd_when_the_currency_is_omitted() {
+        let input: IncomeInput = serde_json::from_str(
+            r#"{"amount_cents":1,"source":"a","category":"Other","description":null,"received_on":"2026-05-01"}"#,
+        )
+        .unwrap();
+        assert_eq!(input.currency, "USD");
     }
 
     #[test]
