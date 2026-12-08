@@ -677,6 +677,31 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unsupported_currencies_in_listing_filters() {
+        let supported = IncomeFilters {
+            currency: Some("EUR".to_owned()),
+            display_currency: "HUF".to_owned(),
+            ..IncomeFilters::default()
+        };
+        assert!(validate_filters(&supported).is_ok());
+
+        let unsupported_display_currency = IncomeFilters {
+            display_currency: "JPY".to_owned(),
+            ..IncomeFilters::default()
+        };
+        let unsupported_record_currency = IncomeFilters {
+            currency: Some("JPY".to_owned()),
+            ..IncomeFilters::default()
+        };
+        for filters in [unsupported_display_currency, unsupported_record_currency] {
+            assert_eq!(
+                validate_filters(&filters).unwrap_err().code,
+                "CURRENCY_UNSUPPORTED"
+            );
+        }
+    }
+
+    #[test]
     fn maps_missing_records_and_database_errors_to_expected_statuses() {
         assert_eq!(not_found().status, StatusCode::NOT_FOUND);
         assert_eq!(

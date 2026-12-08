@@ -42,3 +42,23 @@ impl IntoResponse for ApiError {
             .into_response()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn error_response_carries_a_translatable_code_and_an_english_fallback() {
+        let response = ApiError::bad_request("SOURCE_LENGTH", "Source is too long").into_response();
+
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "code": "SOURCE_LENGTH", "error": "Source is too long" })
+        );
+    }
+}
