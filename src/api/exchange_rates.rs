@@ -1,14 +1,14 @@
 use axum::{
     extract::{Query, State},
     http::StatusCode,
-    routing::get,
-    Json, Router,
+    routing::{get, post},
+    Extension, Json, Router,
 };
 use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 
-use super::{currencies::is_supported, error::ApiError};
+use super::{currencies::is_supported, error::ApiError, rate_provider::RateProvider};
 
 /// All rates are quoted against this currency, so it has no stored rate.
 pub const PIVOT_CURRENCY: &str = "EUR";
@@ -17,7 +17,9 @@ pub const PIVOT_CURRENCY: &str = "EUR";
 pub const MAX_RATE_AGE_DAYS: i32 = 7;
 
 pub fn router() -> Router<PgPool> {
-    Router::new().route("/api/exchange-rates", get(list_rates).put(put_rate))
+    Router::new()
+        .route("/api/exchange-rates", get(list_rates).put(put_rate))
+        .route("/api/exchange-rates/refresh", post(refresh_rates))
 }
 
 #[derive(Debug, Deserialize)]
@@ -111,6 +113,27 @@ async fn put_rate(
     .map_err(internal)?;
     tracing::info!(currency = %input.currency, date = %input.date, "exchange_rate_set");
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+struct Refreshed {
+    stored: u64,
+}
+
+/// Fetches the latest rates from the provider now.
+async fn refresh_rates(
+    State(pool): State<PgPool>,
+    Extension(provider): Extension<RateProvider>,
+) -> Result<Json<Refreshed>, ApiError> {
+    let stored = provider.refresh(&pool, None).await.map_err(|error| {
+        tracing::warn!(%error, "Manual exchange rate refresh failed");
+        ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "RATES_UNAVAILABLE",
+            message: "Exchange rates could not be refreshed".to_owned(),
+        }
+    })?;
+    Ok(Json(Refreshed { stored }))
 }
 
 #[cfg(test)]

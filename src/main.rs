@@ -3,11 +3,11 @@ mod config;
 mod db;
 
 use anyhow::Result;
-use axum::{routing::get, Router};
+use axum::{routing::get, Extension, Router};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use crate::config::Settings;
+use crate::{api::rate_provider::RateProvider, config::Settings};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -22,12 +22,18 @@ async fn main() -> Result<()> {
     let settings = Settings::from_env()?;
     let pool = db::connect(&settings.database_url).await?;
     db::migrate(&pool).await?;
+    let rates = RateProvider::new(
+        settings.exchange_rate_provider_url.clone(),
+        settings.exchange_rate_refresh,
+    )?;
+    rates.clone().spawn_refresh(pool.clone());
 
     let app = Router::new()
         .merge(api::incomes::router())
         .merge(api::currencies::router())
         .merge(api::exchange_rates::router())
         .route("/health", get(api::health::health_check))
+        .layer(Extension(rates))
         .layer(TraceLayer::new_for_http())
         .with_state(pool);
 

@@ -2,7 +2,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     routing::get,
-    Json, Router,
+    Extension, Json, Router,
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,7 @@ use super::{
     currencies::{is_supported, DEFAULT_CURRENCY},
     error::ApiError,
     exchange_rates::{MAX_RATE_AGE_DAYS, PIVOT_CURRENCY},
+    rate_provider::RateProvider,
 };
 
 const CATEGORIES: &[&str] = &["Salary", "Freelance", "Investments", "Business", "Other"];
@@ -405,6 +406,7 @@ async fn get_income(
 
 async fn create_income(
     State(pool): State<PgPool>,
+    Extension(rates): Extension<RateProvider>,
     Json(input): Json<IncomeInput>,
 ) -> Result<(StatusCode, Json<Income>), ApiError> {
     let input = validate_input(input)?;
@@ -431,11 +433,13 @@ async fn create_income(
         currency = %income.currency,
         "income_created"
     );
+    rates.ensure_rates_for(&pool, income.received_on).await;
     Ok((StatusCode::CREATED, Json(income)))
 }
 
 async fn update_income(
     State(pool): State<PgPool>,
+    Extension(rates): Extension<RateProvider>,
     Path(id): Path<Uuid>,
     Json(input): Json<IncomeInput>,
 ) -> Result<Json<Income>, ApiError> {
@@ -466,6 +470,7 @@ async fn update_income(
         currency = %income.currency,
         "income_updated"
     );
+    rates.ensure_rates_for(&pool, income.received_on).await;
     Ok(Json(income))
 }
 
