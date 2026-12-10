@@ -2,7 +2,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, patch},
     Json, Router,
 };
 use chrono::{DateTime, NaiveDate, Utc};
@@ -17,6 +17,7 @@ const MAX_PAGE_SIZE: u32 = 100;
 pub fn router() -> Router<PgPool> {
     Router::new()
         .route("/api/incomes", get(list_incomes).post(create_income))
+        .route("/api/incomes/:id/archive", patch(set_income_archive))
         .route(
             "/api/incomes/:id",
             get(get_income).put(update_income).delete(delete_income),
@@ -33,6 +34,7 @@ pub struct Income {
     received_on: NaiveDate,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    archived: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -42,6 +44,11 @@ pub struct IncomeInput {
     category: String,
     description: Option<String>,
     received_on: NaiveDate,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArchiveIncome {
+    archived: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,6 +62,7 @@ pub struct IncomeFilters {
     to: Option<NaiveDate>,
     sort_by: String,
     sort_order: String,
+    archived: bool,
 }
 
 impl Default for IncomeFilters {
@@ -68,6 +76,7 @@ impl Default for IncomeFilters {
             to: None,
             sort_by: "received_on".to_owned(),
             sort_order: "desc".to_owned(),
+            archived: false,
         }
     }
 }
@@ -245,7 +254,15 @@ async fn list_incomes(
         AND ($2::date IS NULL OR received_on >= $2)
         AND ($3::date IS NULL OR received_on <= $3)
         AND ($4::text IS NULL OR source ILIKE $4 OR COALESCE(description, '') ILIKE $4)
+        AND archived = $5
     ";
+
+    // Keep the page and its totals consistent if a record moves between lists.
+    let mut transaction = pool.begin().await.map_err(ApiError::internal)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *transaction)
+        .await
+        .map_err(ApiError::internal)?;
 
     let (total_items, total_amount_cents): (i64, i64) = sqlx::query_as(&format!(
         "SELECT COUNT(*), COALESCE(SUM(amount_cents), 0)::BIGINT FROM incomes WHERE {where_clause}"
@@ -254,25 +271,29 @@ async fn list_incomes(
     .bind(from)
     .bind(to)
     .bind(&search)
-    .fetch_one(&pool)
+    .bind(filters.archived)
+    .fetch_one(&mut *transaction)
     .await
     .map_err(ApiError::internal)?;
 
     let data = sqlx::query_as::<_, Income>(&format!(
-        "SELECT id, amount_cents, source, category, description, received_on, created_at, updated_at
+        "SELECT id, amount_cents, source, category, description, received_on, created_at, updated_at, archived
          FROM incomes WHERE {where_clause}
          ORDER BY {sort_column} {sort_direction}, id ASC
-         LIMIT $5 OFFSET $6"
+         LIMIT $6 OFFSET $7"
     ))
     .bind(category)
     .bind(from)
     .bind(to)
     .bind(search)
+    .bind(filters.archived)
     .bind(page_size)
     .bind(offset)
-    .fetch_all(&pool)
+    .fetch_all(&mut *transaction)
     .await
     .map_err(ApiError::internal)?;
+
+    transaction.commit().await.map_err(ApiError::internal)?;
 
     Ok(Json(IncomeList {
         data,
@@ -291,7 +312,7 @@ async fn get_income(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Income>, ApiError> {
     sqlx::query_as::<_, Income>(
-        "SELECT id, amount_cents, source, category, description, received_on, created_at, updated_at
+        "SELECT id, amount_cents, source, category, description, received_on, created_at, updated_at, archived
          FROM incomes WHERE id = $1",
     )
     .bind(id)
@@ -310,7 +331,7 @@ async fn create_income(
     let income = sqlx::query_as::<_, Income>(
         "INSERT INTO incomes (id, amount_cents, source, category, description, received_on)
          VALUES ($1, $2, $3, $4, $5, $6)
-         RETURNING id, amount_cents, source, category, description, received_on, created_at, updated_at",
+         RETURNING id, amount_cents, source, category, description, received_on, created_at, updated_at, archived",
     )
     .bind(Uuid::new_v4())
     .bind(input.amount_cents)
@@ -342,7 +363,7 @@ async fn update_income(
          SET amount_cents = $2, source = $3, category = $4, description = $5,
              received_on = $6, updated_at = NOW()
          WHERE id = $1
-         RETURNING id, amount_cents, source, category, description, received_on, created_at, updated_at",
+         RETURNING id, amount_cents, source, category, description, received_on, created_at, updated_at, archived",
     )
     .bind(id)
     .bind(input.amount_cents)
@@ -361,6 +382,29 @@ async fn update_income(
         category = %income.category,
         "income_updated"
     );
+    Ok(Json(income))
+}
+
+async fn set_income_archive(
+    State(pool): State<PgPool>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<ArchiveIncome>,
+) -> Result<Json<Income>, ApiError> {
+    let income = sqlx::query_as::<_, Income>(
+        "UPDATE incomes
+         SET archived = $2,
+             updated_at = CASE WHEN archived <> $2 THEN NOW() ELSE updated_at END
+         WHERE id = $1
+         RETURNING id, amount_cents, source, category, description, received_on, created_at, updated_at, archived",
+    )
+    .bind(id)
+    .bind(input.archived)
+    .fetch_optional(&pool)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(ApiError::not_found)?;
+
+    tracing::info!(income_id = %id, archived = input.archived, "income_archive_status_set");
     Ok(Json(income))
 }
 
@@ -528,6 +572,29 @@ mod tests {
         for filters in invalid_filters {
             let error = validate_filters(&filters).unwrap_err();
             assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+    }
+
+    #[test]
+    fn defaults_to_active_income_and_accepts_explicit_archive_filter() {
+        let default: IncomeFilters = serde_json::from_str("{}").unwrap();
+        let archived: IncomeFilters = serde_json::from_str(r#"{"archived":true}"#).unwrap();
+        let active: IncomeFilters = serde_json::from_str(r#"{"archived":false}"#).unwrap();
+
+        assert!(!default.archived);
+        assert!(archived.archived);
+        assert!(!active.archived);
+    }
+
+    #[test]
+    fn archive_requests_require_an_explicit_boolean() {
+        let archive: ArchiveIncome = serde_json::from_str(r#"{"archived":true}"#).unwrap();
+        let restore: ArchiveIncome = serde_json::from_str(r#"{"archived":false}"#).unwrap();
+
+        assert!(archive.archived);
+        assert!(!restore.archived);
+        for invalid in ["{}", r#"{"archived":"true"}"#, r#"{"archived":null}"#] {
+            assert!(serde_json::from_str::<ArchiveIncome>(invalid).is_err());
         }
     }
 

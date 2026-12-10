@@ -7,8 +7,6 @@ pub async fn connect(database_url: &str) -> Result<Pool<Postgres>> {
 }
 
 pub async fn migrate(pool: &Pool<Postgres>) -> Result<()> {
-    sqlx::raw_sql(include_str!("../../migrations/0001_create_incomes.sql"))
-        .execute(pool)
-        .await?;
+    sqlx::migrate!().run(pool).await?;
     Ok(())
 }
